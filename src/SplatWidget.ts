@@ -756,14 +756,22 @@ export class SplatWidget extends HTMLElement {
     const neckYaw = clampAbs(gazeNdcX * g.maxNeckYaw * tracking.head, g.maxNeckYaw) + exprNeckYaw;
     const neckPitch = clampAbs(gazeNdcY * g.maxNeckPitch * tracking.head, g.maxNeckPitch) + exprNeckPitch;
     const neckQ = new THREE.Quaternion();
+    const neckRest = neck ? new THREE.Vector3(...neck.pos) : new THREE.Vector3(0, 0, 0);
     if (neck) {
       neckQ.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), exprNeckRoll));
       neckQ.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), neckYaw));
       neckQ.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -neckPitch));
-      sk.setBoneQuatPos(neck.idx, neckQ, new THREE.Vector3(...neck.pos));
+      // Spark's dual-quaternion skinning rotates around the origin and translates by (pos - restPos).
+      // Compensate with pos' = worldPos + restPos - quat*restPos so each head joint pivots in place
+      // around its own rest position (especially off-origin eyeballs and jaw hinge).
+      const neckPivotPos = neckRest.clone().add(neckRest).sub(neckRest.clone().applyQuaternion(neckQ));
+      sk.setBoneQuatPos(neck.idx, neckQ, neckPivotPos);
     }
 
-    // Eyes - cursor tracking + gaze offset, inherits neck rotation
+    const neckChildWorldPos = (childRest: THREE.Vector3): THREE.Vector3 =>
+      neckRest.clone().add(childRest.clone().sub(neckRest).applyQuaternion(neckQ));
+
+    // Eyes - cursor tracking + gaze offset, inherits neck rotation around each eyeball socket center
     const gazeX = frame.expression.gazeX ?? 0;
     const gazeY = frame.expression.gazeY ?? 0;
     const eyeYaw =
@@ -776,18 +784,25 @@ export class SplatWidget extends HTMLElement {
       localQ.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), eyeYaw));
       localQ.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -eyePitch));
       const q = neckQ.clone().multiply(localQ);
-      sk.setBoneQuatPos(eye.idx, q, new THREE.Vector3(...eye.pos));
+      const rest = new THREE.Vector3(...eye.pos);
+      const worldPos = neckChildWorldPos(rest);
+      const pivotPos = worldPos.add(rest).sub(rest.clone().applyQuaternion(q));
+      sk.setBoneQuatPos(eye.idx, q, pivotPos);
     }
 
-    // Jaw - expression jawOpen only, inherits neck rotation
+    // Jaw - expression jawOpen only, inherits neck rotation around the jaw hinge
     if (jaw) {
       const jawAngle = frame.expression.jawOpen ?? 0;
       const localJaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), jawAngle);
       const jq = neckQ.clone().multiply(localJaw);
-      sk.setBoneQuatPos(jaw.idx, jq, new THREE.Vector3(...jaw.pos));
+      const rest = new THREE.Vector3(...jaw.pos);
+      const worldPos = neckChildWorldPos(rest);
+      const pivotPos = worldPos.add(rest).sub(rest.clone().applyQuaternion(jq));
+      sk.setBoneQuatPos(jaw.idx, jq, pivotPos);
     }
 
     // Virtual bones - translate from rest position to simulate expressions
+    const neckPivotDelta = neckRest.clone().sub(neckRest.clone().applyQuaternion(neckQ));
     for (const bone of bones) {
       if (!bone.virtual) continue;
       const rest = new THREE.Vector3(...bone.pos);
@@ -815,8 +830,8 @@ export class SplatWidget extends HTMLElement {
         off.z += (expr.noseSneer ?? 0) * 0.01;
       }
 
-      rest.add(off);
-      sk.setBoneQuatPos(bone.idx, neckQ, rest);
+      const pivotPos = rest.add(neckPivotDelta).add(off.applyQuaternion(neckQ));
+      sk.setBoneQuatPos(bone.idx, neckQ, pivotPos);
     }
 
     sk.updateBones();

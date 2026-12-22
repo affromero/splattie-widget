@@ -239,4 +239,69 @@ describe('SplatWidget', () => {
     expect((branchCall![1] as THREE.Quaternion).y).toBeGreaterThan(0);
     expect(updateBones).toHaveBeenCalled();
   });
+
+  it('pivots off-origin head eyes and jaw in place under Spark dual-quaternion skinning', async () => {
+    const setBoneQuatPos = vi.fn();
+    const updateBones = vi.fn();
+    const neckRest = new THREE.Vector3(0, -0.05, -0.02);
+    const leftEyeRest = new THREE.Vector3(-0.032, 0.012, 0.031);
+    const jawRest = new THREE.Vector3(0, -0.045, 0.015);
+    createSparkInstanceMock.mockResolvedValueOnce({
+      renderer: {
+        render,
+        setAnimationLoop,
+        dispose: vi.fn(),
+        setClearColor: vi.fn(),
+      },
+      scene: new THREE.Scene(),
+      camera: new THREE.PerspectiveCamera(60, 1, 0.001, 100),
+      splatMesh: new THREE.Object3D(),
+      skinning: { setBoneQuatPos, updateBones },
+      bones: [
+        { name: 'neck', pos: neckRest.toArray() as [number, number, number], idx: 0, parentIdx: -1 },
+        { name: 'leftEye', pos: leftEyeRest.toArray() as [number, number, number], idx: 1, parentIdx: 0 },
+        { name: 'jaw', pos: jawRest.toArray() as [number, number, number], idx: 2, parentIdx: 0 },
+      ],
+      canvas: document.createElement('canvas'),
+      baselinePositions: null,
+      packedArray: null,
+      packedSplatsRef: null,
+    });
+
+    const widget = document.createElement(tagName) as SplatWidget;
+    widget.setAttribute('src', 'avatar.ply');
+    await widget.connectedCallback();
+    widget._stateMachine?.updateStates({
+      idle: {
+        ghost: { amplitude: 0, frequency: 0, wobble: 0 },
+        expression: { neckYaw: 0.25, gazeX: 0.22, jawOpen: 0.3 },
+        camera: { theta: 0, phi: 88, radius: 0.72 },
+        rotation: [0, 0, 0],
+        tracking: { eyes: 0, head: 0 },
+      },
+    });
+    const loop = setAnimationLoop.mock.calls[0][0] as (timeMs: number) => void;
+    loop(16);
+
+    const neckCall = setBoneQuatPos.mock.calls.find(([idx]) => idx === 0)!;
+    const eyeCall = setBoneQuatPos.mock.calls.find(([idx]) => idx === 1)!;
+    const jawCall = setBoneQuatPos.mock.calls.find(([idx]) => idx === 2)!;
+
+    // Spark computes x' = q * x + (p - rest). Verify each joint center lands at its
+    // true hierarchical world position rather than swinging around the origin.
+    const applySpark = (x: THREE.Vector3, q: THREE.Quaternion, p: THREE.Vector3, rest: THREE.Vector3): THREE.Vector3 =>
+      x.clone().applyQuaternion(q).add(p).sub(rest);
+
+    const neckQ = neckCall[1] as THREE.Quaternion;
+    const neckP = neckCall[2] as THREE.Vector3;
+    expect(applySpark(neckRest, neckQ, neckP, neckRest).distanceTo(neckRest)).toBeLessThan(1e-6);
+
+    const expectedEyeWorld = neckRest.clone().add(leftEyeRest.clone().sub(neckRest).applyQuaternion(neckQ));
+    const eyeCenterAfter = applySpark(leftEyeRest, eyeCall[1] as THREE.Quaternion, eyeCall[2] as THREE.Vector3, leftEyeRest);
+    expect(eyeCenterAfter.distanceTo(expectedEyeWorld)).toBeLessThan(1e-6);
+
+    const expectedJawWorld = neckRest.clone().add(jawRest.clone().sub(neckRest).applyQuaternion(neckQ));
+    const jawHingeAfter = applySpark(jawRest, jawCall[1] as THREE.Quaternion, jawCall[2] as THREE.Vector3, jawRest);
+    expect(jawHingeAfter.distanceTo(expectedJawWorld)).toBeLessThan(1e-6);
+  });
 });
